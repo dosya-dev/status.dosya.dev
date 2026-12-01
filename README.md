@@ -1,5 +1,7 @@
 # @dosya-dev/status - status.dosya.dev
 
+dosya.dev is cloud storage for photographers, video editors and small teams who work with large files, with no download fees.
+
 > **Open source (MIT).** This repository is a read-only public mirror, synced
 > automatically from the dosya.dev monorepo on each production release. It is
 > self-contained and free to read, fork, and adapt under the [MIT License](./LICENSE).
