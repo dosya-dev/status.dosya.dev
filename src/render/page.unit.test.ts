@@ -83,7 +83,7 @@ describe("renderPage: shell", () => {
     expect(html).toContain("fonts.googleapis.com");
     expect(html).toContain("Space+Grotesk");
     expect(html).toContain('href="https://dosya.dev"');
-    expect(html).toContain('href="https://dosya.dev/help"');
+    expect(html).toContain('href="https://dosya.dev/help/"');
     expect(html).toContain('href="/rss.xml"');
     expect(html).toContain('href="/api/status"');
     expect(html).toContain(`<time class="ts" data-ts="${NOW}">`);

@@ -33,7 +33,7 @@ const TILE_RANGES: Array<{ range: RangeKey; label: string; seconds: number }> = 
 ];
 
 const PRODUCT_URL = "https://dosya.dev";
-const SUPPORT_URL = "https://dosya.dev/help";
+const SUPPORT_URL = "https://dosya.dev/help/";
 const SECURITY_URL = "https://dosya.dev/.well-known/security.txt";
 const STATUS_URL = "https://status.dosya.dev/";
 const SOCIAL_IMAGE_URL = "https://status.dosya.dev/social-preview.png";
