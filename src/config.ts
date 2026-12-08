@@ -4,10 +4,13 @@ export type ComponentKey =
   | "api"
   | "rest"
   | "files"
+  | "restdl"
   | "webdav"
   | "dav"
+  | "davdl"
   | "s3"
   | "s3auth"
+  | "s3dl"
   | "sftp";
 export type ProbeKind = "http" | "sftp";
 export type ProbeState = "up" | "degraded" | "down";
@@ -23,7 +26,15 @@ export interface ComponentDef {
   /** How probeHttp authenticates. Absent means an unauthenticated probe. */
   auth?: "bearer" | "basic" | "sigv4";
   /** Which body assertion applies when a success status is not proof on its own. */
-  bodyAssert?: "filesOk" | "listBucketResult";
+  bodyAssert?: "filesOk" | "listBucketResult" | "exactBytes";
+  /** For bodyAssert "exactBytes": the byte length the downloaded body must have. */
+  expectedBytes?: number;
+  /**
+   * Follow ONE redirect, without credentials, and judge the final response.
+   * REST downloads answer 302 to a presigned storage URL, and the presigned
+   * hop is the part that broke on 2026-12-04 while every listing stayed green.
+   */
+  followRedirect?: boolean;
   headers?: Record<string, string>;
   credentials?: {
     apiKey?: string;
@@ -56,6 +67,16 @@ export interface Env {
   PROBE_FOLDER_ID?: string;
   PROBE_S3_ACCESS_KEY_ID?: string;
   PROBE_S3_SECRET?: string;
+  /**
+   * The file the three download probes fetch, which must sit in the probe
+   * workspace: its id (REST), its path from the workspace root without a
+   * leading slash (WebDAV under /All/, and the S3 key), and its exact size in
+   * bytes. A body of any other length reads as down, so an HTML error page or
+   * an empty 200 cannot pass. All three must be set or no download probe runs.
+   */
+  PROBE_DOWNLOAD_FILE_ID?: string;
+  PROBE_DOWNLOAD_PATH?: string;
+  PROBE_DOWNLOAD_BYTES?: string;
   // Alerting. An absent value disables that channel silently, matching
   // apps/api's resolveDsn convention: a monitoring worker must boot and probe
   // even when its alert config is incomplete.
@@ -82,10 +103,13 @@ export const COMPONENT_ORDER: ComponentKey[] = [
   "api",
   "rest",
   "files",
+  "restdl",
   "webdav",
   "dav",
+  "davdl",
   "s3",
   "s3auth",
+  "s3dl",
   "sftp",
 ];
 export const COMPONENT_LABELS: Record<ComponentKey, string> = {
@@ -97,10 +121,13 @@ export const COMPONENT_LABELS: Record<ComponentKey, string> = {
   // while GET /api/files was returning 500.
   rest: "REST API (routing)",
   files: "File Listing",
+  restdl: "File Download",
   webdav: "WebDAV (routing)",
   dav: "WebDAV Listing",
+  davdl: "WebDAV Download",
   s3: "S3 API (routing)",
   s3auth: "S3 Listing",
+  s3dl: "S3 Download",
   sftp: "SFTP",
 };
 
@@ -164,10 +191,11 @@ export const PRODUCT_GROUPS: GroupDef[] = [
       {
         key: "rest",
         label: "REST API",
-        description: "Confirms API routing is live, then lists a real workspace folder with a read-only key to prove the file API works end to end.",
+        description: "Confirms API routing is live, then lists a real workspace folder and downloads a real file with a read-only key to prove the file API works end to end.",
         checks: [
           { key: "rest", label: "Routing" },
           { key: "files", label: "File listing" },
+          { key: "restdl", label: "File download" },
         ],
       },
     ],
@@ -179,19 +207,21 @@ export const PRODUCT_GROUPS: GroupDef[] = [
       {
         key: "webdav",
         label: "WebDAV",
-        description: "Confirms the WebDAV endpoint is reachable, then lists a real folder over an authenticated session.",
+        description: "Confirms the WebDAV endpoint is reachable, then lists a real folder and downloads a real file over an authenticated session.",
         checks: [
           { key: "webdav", label: "Routing" },
           { key: "dav", label: "Listing" },
+          { key: "davdl", label: "Download" },
         ],
       },
       {
         key: "s3",
         label: "S3 API",
-        description: "Confirms unsigned requests are rejected, then performs a signed bucket listing to prove the S3 gateway works end to end.",
+        description: "Confirms unsigned requests are rejected, then performs a signed bucket listing and a signed download to prove the S3 gateway works end to end.",
         checks: [
           { key: "s3", label: "Routing" },
           { key: "s3auth", label: "Listing" },
+          { key: "s3dl", label: "Download" },
         ],
       },
       {
@@ -232,6 +262,11 @@ export const LATENCY_CEILING_MS: Partial<Record<ComponentKey, number>> = {
   files: 8000,
   dav: 4000,
   s3auth: 4000,
+  // Downloads are new and unmeasured, so they start loose. restdl is two
+  // requests (the API answer, then the presigned storage fetch).
+  restdl: 8000,
+  davdl: 6000,
+  s3dl: 6000,
 };
 
 export function resolveComponents(env: Env): ComponentDef[] {
@@ -314,6 +349,61 @@ export function resolveComponents(env: Env): ComponentDef[] {
         secretAccessKey: env.PROBE_S3_SECRET,
       },
     });
+  }
+
+  // Download probes. Listings prove D1 and routing; only a download proves the
+  // bytes come back. The REST path is presign-and-redirect and so depends on
+  // the R2 S3 access keys; WebDAV and S3 stream through the R2 binding. The
+  // 2026-12-04 revoked R2 token broke REST downloads for ~34h while every
+  // probe above, /health's R2 HEAD included, stayed green.
+  const dlFileId = env.PROBE_DOWNLOAD_FILE_ID;
+  const dlPath = (env.PROBE_DOWNLOAD_PATH || "").replace(/^\/+|\/+$/g, "");
+  const dlBytes = Number.parseInt(env.PROBE_DOWNLOAD_BYTES || "", 10);
+  if (dlFileId && dlPath && Number.isFinite(dlBytes) && dlBytes > 0) {
+    const encPath = dlPath.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+    if (key && ws) {
+      components.push({
+        key: "restdl",
+        label: COMPONENT_LABELS.restdl,
+        kind: "http",
+        method: "GET",
+        url: `${apiBase}/api/files/${encodeURIComponent(dlFileId)}/download`,
+        auth: "bearer",
+        followRedirect: true,
+        bodyAssert: "exactBytes",
+        expectedBytes: dlBytes,
+        credentials: { apiKey: key },
+      });
+    }
+    if (key && ws && email) {
+      components.push({
+        key: "davdl",
+        label: COMPONENT_LABELS.davdl,
+        kind: "http",
+        method: "GET",
+        url: `${apiBase}/webdav/${encodeURIComponent(ws)}/All/${encPath}`,
+        auth: "basic",
+        bodyAssert: "exactBytes",
+        expectedBytes: dlBytes,
+        credentials: { apiKey: key, email },
+      });
+    }
+    if (ws && env.PROBE_S3_ACCESS_KEY_ID && env.PROBE_S3_SECRET) {
+      components.push({
+        key: "s3dl",
+        label: COMPONENT_LABELS.s3dl,
+        kind: "http",
+        method: "GET",
+        url: `${apiBase}/s3/${encodeURIComponent(ws)}/${encPath}`,
+        auth: "sigv4",
+        bodyAssert: "exactBytes",
+        expectedBytes: dlBytes,
+        credentials: {
+          accessKeyId: env.PROBE_S3_ACCESS_KEY_ID,
+          secretAccessKey: env.PROBE_S3_SECRET,
+        },
+      });
+    }
   }
   return components;
 }

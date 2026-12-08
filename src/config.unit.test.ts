@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { resolveComponents, COMPONENT_ORDER, type Env } from "./config";
+import { resolveComponents, COMPONENT_ORDER, LATENCY_CEILING_MS, type Env } from "./config";
 
 const baseEnv = {} as unknown as Env;
 
@@ -13,10 +13,13 @@ describe("resolveComponents", () => {
       "api",
       "rest",
       "files",
+      "restdl",
       "webdav",
       "dav",
+      "davdl",
       "s3",
       "s3auth",
+      "s3dl",
       "sftp",
     ]);
     const web = comps.find((c) => c.key === "web")!;
@@ -106,6 +109,78 @@ describe("resolveComponents, authenticated probes", () => {
     // would be probed, stored, and then never rendered.
     for (const c of resolveComponents(env)) {
       expect(COMPONENT_ORDER).toContain(c.key);
+    }
+  });
+});
+
+describe("resolveComponents, download probes", () => {
+  const base = {
+    STATUS_DB: {} as D1Database,
+    PROBE_API_KEY: "dos_test",
+    PROBE_EMAIL: "smoke@example.com",
+    PROBE_WORKSPACE_ID: "ws_AAAAAAAAAAAAAAAAAAAAA",
+    PROBE_FOLDER_ID: "fld_BBBBBBBBBBBBBBBBBBBBB",
+    PROBE_S3_ACCESS_KEY_ID: "AKIA",
+    PROBE_S3_SECRET: "secret",
+  };
+  const env = {
+    ...base,
+    PROBE_DOWNLOAD_FILE_ID: "file_CCCCCCCCCCCCCCCCCCCCC",
+    PROBE_DOWNLOAD_PATH: "/smoke anchor/probe.txt",
+    PROBE_DOWNLOAD_BYTES: "36",
+  };
+  const find = (e: typeof base, key: string) => resolveComponents(e).find((c) => c.key === key);
+
+  it("downloads the file by id over REST, following the presigned redirect", () => {
+    const c = find(env, "restdl");
+    expect(c?.url).toBe("https://api.dosya.dev/api/files/file_CCCCCCCCCCCCCCCCCCCCC/download");
+    expect(c?.auth).toBe("bearer");
+    expect(c?.followRedirect).toBe(true);
+    expect(c?.bodyAssert).toBe("exactBytes");
+    expect(c?.expectedBytes).toBe(36);
+  });
+
+  it("downloads the same file by path over WebDAV under /All/ and over S3, encoded per segment", () => {
+    const dav = find(env, "davdl");
+    expect(dav?.url).toBe("https://api.dosya.dev/webdav/ws_AAAAAAAAAAAAAAAAAAAAA/All/smoke%20anchor/probe.txt");
+    expect(dav?.method).toBe("GET");
+    expect(dav?.auth).toBe("basic");
+    expect(dav?.followRedirect).toBeUndefined();
+    const s3 = find(env, "s3dl");
+    expect(s3?.url).toBe("https://api.dosya.dev/s3/ws_AAAAAAAAAAAAAAAAAAAAA/smoke%20anchor/probe.txt");
+    expect(s3?.auth).toBe("sigv4");
+    expect(s3?.expectedBytes).toBe(36);
+  });
+
+  it("runs no download probe unless the file id, path and size are all set", () => {
+    for (const drop of ["PROBE_DOWNLOAD_FILE_ID", "PROBE_DOWNLOAD_PATH", "PROBE_DOWNLOAD_BYTES"] as const) {
+      const { [drop]: _gone, ...partial } = env;
+      const keys = resolveComponents(partial).map((c) => c.key);
+      expect(keys, drop).not.toContain("restdl");
+      expect(keys, drop).not.toContain("davdl");
+      expect(keys, drop).not.toContain("s3dl");
+    }
+  });
+
+  it("refuses a size that is not a positive number", () => {
+    for (const bytes of ["0", "-5", "abc", ""]) {
+      const keys = resolveComponents({ ...env, PROBE_DOWNLOAD_BYTES: bytes }).map((c) => c.key);
+      expect(keys, bytes).not.toContain("restdl");
+    }
+  });
+
+  it("drops s3dl without the S3 pair and davdl without the email", () => {
+    const { PROBE_S3_ACCESS_KEY_ID, PROBE_S3_SECRET, PROBE_EMAIL, ...partial } = env;
+    const keys = resolveComponents(partial).map((c) => c.key);
+    expect(keys).toContain("restdl");
+    expect(keys).not.toContain("davdl");
+    expect(keys).not.toContain("s3dl");
+  });
+
+  it("orders every download key within COMPONENT_ORDER and gives each a ceiling", () => {
+    for (const key of ["restdl", "davdl", "s3dl"] as const) {
+      expect(COMPONENT_ORDER).toContain(key);
+      expect(LATENCY_CEILING_MS[key]).toBeGreaterThan(0);
     }
   });
 });

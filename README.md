@@ -14,7 +14,7 @@ page + a JSON API + a token-gated admin surface.
 
 ## Components probed
 
-Ten components, in two groups. The first group needs no credentials and can only
+Thirteen components, in two groups. The first group needs no credentials and can only
 see whether a surface is routed and answering. The second authenticates and
 asserts the response body, so it can see a broken listing. That distinction is
 the whole point of the split: for three weeks `GET /api/files` returned 500
@@ -32,6 +32,9 @@ while this page reported 100 percent, because the only REST probe asserted a
 | `dav` | `PROPFIND api.dosya.dev/webdav/{ws}/All/`, `Depth: 1` (basic) | 207. `/All/` is the real tree, so this resolves against the database |
 | `s3` | `GET api.dosya.dev/s3/` (unauth) | S3 XML error (200/400/403). Routing only |
 | `s3auth` | `GET api.dosya.dev/s3/{ws}?list-type=2` (SigV4) | 200 **and** `ListBucketResult` in the body |
+| `restdl` | `GET api.dosya.dev/api/files/{id}/download` (bearer), then the 302 presigned URL **without** credentials | final 200 **and** a body of exactly `PROBE_DOWNLOAD_BYTES`. The only probe that touches the presigned storage path |
+| `davdl` | `GET api.dosya.dev/webdav/{ws}/All/{path}` (basic) | 200 **and** exactly `PROBE_DOWNLOAD_BYTES` |
+| `s3dl` | `GET api.dosya.dev/s3/{ws}/{path}` (SigV4) | 200 **and** exactly `PROBE_DOWNLOAD_BYTES` |
 | `sftp` | TCP connect `sftp.dosya.dev:22` | first bytes are an `SSH-2.0-` banner |
 
 Every target is env-configurable (`API_BASE`, `WEB_PROBE_URL`, `DOCS_PROBE_URL`,
@@ -136,6 +139,7 @@ configuration is incomplete.
 | `STATUS_PUBLIC_URL` | alert bodies link to the default `https://status.dosya.dev` |
 | `PROBE_API_KEY`, `PROBE_EMAIL`, `PROBE_WORKSPACE_ID`, `PROBE_FOLDER_ID` | the `files` and `dav` components are not probed at all |
 | `PROBE_S3_ACCESS_KEY_ID`, `PROBE_S3_SECRET` | the `s3auth` component is not probed at all |
+| `PROBE_DOWNLOAD_FILE_ID`, `PROBE_DOWNLOAD_PATH`, `PROBE_DOWNLOAD_BYTES` | no download probe runs (`restdl`, `davdl`, `s3dl`). The file must live in the probe workspace; the path is from the workspace root (e.g. `folder/file.txt`) and is used both under WebDAV `/All/` and as the S3 key. **Deleting, moving or changing that file reads as a download outage** |
 
 The probe credential is a **read**-scoped, workspace-pinned API key with **no
 folder anchor**. Read scope is what makes its presence here survivable: the key

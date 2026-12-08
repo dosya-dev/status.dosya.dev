@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { interpretHttp, assertBody } from "./http";
+import { interpretHttp, assertBody, assertBytes, redirectTarget, describeFailure, probeHttp } from "./http";
+import { vi, afterEach } from "vitest";
+import type { ComponentDef } from "../config";
 
 describe("interpretHttp, existing keys", () => {
   it("web is up on any 2xx or 3xx", () => {
@@ -93,5 +95,113 @@ describe("assertBody", () => {
   });
   it("passes when no assertion is configured", () => {
     expect(assertBody(undefined, "anything")).toBe(true);
+  });
+});
+
+describe("download keys", () => {
+  it("need 200 AND the exact byte count", () => {
+    for (const k of ["restdl", "davdl", "s3dl"]) {
+      expect(interpretHttp(k, { status: 200, bodyOk: true }), k).toBe("up");
+      expect(interpretHttp(k, { status: 200, bodyOk: false }), k).toBe("down");
+      expect(interpretHttp(k, { status: 206, bodyOk: true }), k).toBe("down");
+      expect(interpretHttp(k, { status: 302, bodyOk: null }), k).toBe("down");
+      expect(interpretHttp(k, { status: 401, bodyOk: null }), k).toBe("down");
+      expect(interpretHttp(k, { status: 403, bodyOk: null }), k).toBe("down");
+    }
+  });
+  it("assertBytes matches only the configured length", () => {
+    expect(assertBytes(36, 36)).toBe(true);
+    expect(assertBytes(36, 0)).toBe(false);
+    expect(assertBytes(36, 1200)).toBe(false);
+    expect(assertBytes(undefined, 36)).toBe(false);
+  });
+  it("assertBody never passes exactBytes on text", () => {
+    expect(assertBody("exactBytes", "x".repeat(36))).toBe(false);
+  });
+  it("redirectTarget follows only real redirects", () => {
+    expect(redirectTarget(302, "https://r2.example/obj?X-Amz-Signature=a", "https://api.example/x")).toBe(
+      "https://r2.example/obj?X-Amz-Signature=a",
+    );
+    expect(redirectTarget(302, "/elsewhere", "https://api.example/x")).toBe("https://api.example/elsewhere");
+    expect(redirectTarget(200, "https://r2.example/obj", "https://api.example/x")).toBeNull();
+    expect(redirectTarget(304, "https://r2.example/obj", "https://api.example/x")).toBeNull();
+    expect(redirectTarget(302, null, "https://api.example/x")).toBeNull();
+  });
+  it("describeFailure names the storage hop and a bad body", () => {
+    expect(describeFailure(401, null, true)).toBe("storage HTTP 401");
+    expect(describeFailure(403, null, false)).toBe("HTTP 403");
+    expect(describeFailure(200, false, false)).toBe("HTTP 200, unexpected body");
+  });
+});
+
+describe("probeHttp, REST download through the presigned redirect", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const def: ComponentDef = {
+    key: "restdl",
+    label: "File Download",
+    kind: "http",
+    method: "GET",
+    url: "https://api.example/api/files/file_X/download",
+    auth: "bearer",
+    followRedirect: true,
+    bodyAssert: "exactBytes",
+    expectedBytes: 5,
+    credentials: { apiKey: "dos_secret" },
+  };
+  const presigned = "https://storage.example/obj?X-Amz-Signature=abc";
+
+  function stub(storage: Response) {
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const auth = new Headers(init.headers).get("authorization");
+        calls.push({ url, auth });
+        if (url === def.url) return new Response(null, { status: 302, headers: { location: presigned } });
+        return storage;
+      }),
+    );
+    return calls;
+  }
+
+  it("is up when storage returns the exact bytes, and never sends the API key to storage", async () => {
+    const calls = stub(new Response("hello", { status: 200 }));
+    const r = await probeHttp(def, 5000);
+    expect(r.state).toBe("up");
+    expect(r.status_code).toBe(200);
+    expect(calls).toEqual([
+      { url: def.url, auth: "Bearer dos_secret" },
+      { url: presigned, auth: null },
+    ]);
+  });
+
+  it("is down, naming storage, when the presigned URL is refused (the revoked R2 key)", async () => {
+    stub(new Response("<Error><Code>Unauthorized</Code></Error>", { status: 401 }));
+    const r = await probeHttp(def, 5000);
+    expect(r.state).toBe("down");
+    expect(r.status_code).toBe(401);
+    expect(r.error).toBe("storage HTTP 401");
+  });
+
+  it("is down when storage answers 200 with the wrong length", async () => {
+    stub(new Response("hello world", { status: 200 }));
+    const r = await probeHttp(def, 5000);
+    expect(r.state).toBe("down");
+    expect(r.error).toBe("storage HTTP 200, unexpected body");
+  });
+
+  it("is down when the API itself refuses, without contacting storage", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        return new Response('{"ok":false}', { status: 403 });
+      }),
+    );
+    const r = await probeHttp(def, 5000);
+    expect(r.state).toBe("down");
+    expect(r.error).toBe("HTTP 403");
+    expect(calls).toEqual([def.url]);
   });
 });

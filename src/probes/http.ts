@@ -62,6 +62,14 @@ export function interpretHttp(key: string, outcome: HttpOutcome): ProbeState {
     case "s3auth":
       return status === 200 && bodyOk === true ? "up" : "down";
 
+    // Downloads. 200 plus a body of exactly the expected length. For restdl
+    // the status is the FINAL one, after the single presigned redirect, so a
+    // 302 to a URL that answers 401/403 (a revoked storage key) reads down.
+    case "restdl":
+    case "davdl":
+    case "s3dl":
+      return status === 200 && bodyOk === true ? "up" : "down";
+
     default:
       // Fail closed. An unrecognised key is a configuration bug, and a
       // configuration bug that reads as "up" is how a status page lies.
@@ -82,7 +90,26 @@ export function assertBody(kind: ComponentDef["bodyAssert"], text: string): bool
     }
   }
   if (kind === "listBucketResult") return text.includes("ListBucketResult");
+  if (kind === "exactBytes") {
+    // Callers assert exactBytes with assertBytes; a text body is not proof.
+    return false;
+  }
   return true;
+}
+
+/** Pure: is this downloaded body exactly the expected length? */
+export function assertBytes(expected: number | undefined, byteLength: number): boolean {
+  return typeof expected === "number" && expected > 0 && byteLength === expected;
+}
+
+/** Pure: the redirect target to follow, or null when this response is final. */
+export function redirectTarget(status: number, location: string | null, base: string): string | null {
+  if (status < 300 || status >= 400 || status === 304 || !location) return null;
+  try {
+    return new URL(location, base).toString();
+  } catch {
+    return null;
+  }
 }
 
 async function authHeaders(def: ComponentDef, nowMs: number): Promise<Record<string, string>> {
@@ -111,18 +138,37 @@ async function authHeaders(def: ComponentDef, nowMs: number): Promise<Record<str
   return {};
 }
 
+/** Pure: the error line stored for a failed check, naming the failing hop. */
+export function describeFailure(status: number, bodyOk: boolean | null, viaStorage: boolean): string {
+  const where = viaStorage ? "storage " : "";
+  if (status >= 200 && status < 300 && bodyOk === false) return `${where}HTTP ${status}, unexpected body`;
+  return `${where}HTTP ${status}`;
+}
+
 export async function probeHttp(def: ComponentDef, timeoutMs: number): Promise<ProbeResult> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const start = Date.now();
   try {
-    const res = await fetch(def.url!, {
+    let res = await fetch(def.url!, {
       method: def.method || "GET",
       signal: ctrl.signal,
       redirect: "manual",
       headers: { ...(def.headers ?? {}), ...(await authHeaders(def, Date.now())) },
     });
-    const latency = Date.now() - start;
+    let viaStorage = false;
+    if (def.followRedirect) {
+      const next = redirectTarget(res.status, res.headers.get("location"), def.url!);
+      if (next) {
+        // Drain the first body so the connection is released, then fetch the
+        // presigned URL WITHOUT the probe's credentials: the signature is in
+        // the query string, and the API key must never leave for storage.
+        await res.body?.cancel();
+        res = await fetch(next, { method: "GET", signal: ctrl.signal, redirect: "manual" });
+        viaStorage = true;
+      }
+    }
+    const headerLatency = Date.now() - start;
     let healthOk: boolean | null = null;
     let bodyOk: boolean | null = null;
     if (def.key === "api") {
@@ -138,6 +184,12 @@ export async function probeHttp(def: ComponentDef, timeoutMs: number): Promise<P
       } catch {
         healthOk = null;
       }
+    } else if (def.bodyAssert === "exactBytes") {
+      try {
+        bodyOk = assertBytes(def.expectedBytes, (await res.arrayBuffer()).byteLength);
+      } catch {
+        bodyOk = false;
+      }
     } else if (def.bodyAssert) {
       try {
         bodyOk = assertBody(def.bodyAssert, await res.text());
@@ -145,6 +197,9 @@ export async function probeHttp(def: ComponentDef, timeoutMs: number): Promise<P
         bodyOk = false;
       }
     }
+    // A download's latency includes its bytes; every other probe keeps the
+    // time-to-headers its latency ceilings were calibrated against.
+    const latency = def.bodyAssert === "exactBytes" ? Date.now() - start : headerLatency;
     const davHeaderPresent = res.headers.has("dav"); // Headers is case-insensitive
     const state = interpretHttp(def.key, {
       status: res.status,
@@ -158,7 +213,7 @@ export async function probeHttp(def: ComponentDef, timeoutMs: number): Promise<P
       state,
       latency_ms: latency,
       status_code: res.status,
-      error: state === "up" ? null : `HTTP ${res.status}`,
+      error: state === "up" ? null : describeFailure(res.status, bodyOk, viaStorage),
     };
   } catch (e: unknown) {
     const err = e as { name?: string; message?: string };
