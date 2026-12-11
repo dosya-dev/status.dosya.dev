@@ -20,5 +20,8 @@
     "typescript": "^5.7.0",
     "vitest": "^3",
     "wrangler": "^4.171.0"
+  },
+  "overrides": {
+    "tinypool": "^2.1.2"
   }
 }
